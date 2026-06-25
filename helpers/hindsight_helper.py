@@ -46,12 +46,15 @@ _DEFAULTS: Dict[str, Any] = {
     "hindsight_bank_id": "",  # Explicit bank ID override; empty = use derived format (prefix-projectname)
     "hindsight_bank_prefix": "a0",
     "hindsight_retain_enabled": True,
+    "hindsight_retain_timeout": 60,
+    "hindsight_retain_use_utility_extract": False,
     "hindsight_recall_enabled": True,
     "hindsight_reflect_enabled": True,
     "hindsight_recall_max_tokens": 4096,
     "hindsight_recall_budget": "mid",
     "hindsight_reflect_budget": "low",
-    "hindsight_reflect_max_tokens": 500,
+    "hindsight_reflect_max_tokens": 192,
+    "hindsight_reflect_timeout": 15,
     "hindsight_cache_ttl": 120,
     "hindsight_debug": False,
 }
@@ -228,6 +231,20 @@ def _get_secret(key: str, default: str = "", context: Optional["AgentContext"] =
         return default
 
 
+def _normalize_base_url(url: str) -> str:
+    """Normalize a Hindsight server root URL for SDK calls.
+
+    The vendored SDK appends `/v1/default/...` itself. Users sometimes paste
+    URLs that already include `/v1` or `/v1/default`, which would otherwise
+    create doubled paths and hard-to-debug 404s.
+    """
+    normalized = str(url or "").strip().rstrip("/")
+    for suffix in ("/v1/default", "/v1"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)].rstrip("/")
+    return normalized
+
+
 def get_base_url(context: Optional["AgentContext"] = None, agent: Any = None) -> Optional[str]:
     """Retrieve HINDSIGHT_BASE_URL with fallback chain.
     
@@ -237,14 +254,14 @@ def get_base_url(context: Optional["AgentContext"] = None, agent: Any = None) ->
     3. None if neither is set
     """
     # First: check environment variable (recommended)
-    url = os.environ.get("HINDSIGHT_BASE_URL", "").strip()
+    url = _normalize_base_url(os.environ.get("HINDSIGHT_BASE_URL", ""))
     if url:
         return url
     
     # Second: fallback to plugin config (for migration compatibility)
     try:
         config = _get_plugin_config(agent)
-        url = config.get("hindsight_base_url", "").strip()
+        url = _normalize_base_url(config.get("hindsight_base_url", ""))
         if url:
             return url
     except Exception as e:
@@ -267,7 +284,22 @@ def is_configured(context: Optional["AgentContext"] = None) -> bool:
     return bool(get_base_url(context, agent))
 
 
-def get_client(context: Optional["AgentContext"] = None) -> Optional[Any]:
+async def _close_client(client: Any) -> None:
+    """Close a short-lived Hindsight SDK client if it exposes close hooks."""
+    if not client:
+        return
+    try:
+        if hasattr(client, "aclose"):
+            await client.aclose()
+        elif hasattr(client, "close"):
+            result = client.close()
+            if hasattr(result, "__await__"):
+                await result
+    except Exception:
+        pass
+
+
+def get_client(context: Optional["AgentContext"] = None, agent: Any = None) -> Optional[Any]:
     """Create a fresh Hindsight client for this call.
     
     A new client is created each time to avoid stale aiohttp ClientSession
@@ -276,10 +308,10 @@ def get_client(context: Optional["AgentContext"] = None) -> Optional[Any]:
     if not HINDSIGHT_AVAILABLE:
         return None
 
-    agent = getattr(context, "agent0", None) if context else None
-    base_url = get_base_url(context, agent)
+    agent_for_cfg = agent if agent is not None else (getattr(context, "agent0", None) if context else None)
+    base_url = get_base_url(context, agent_for_cfg)
     if not base_url:
-        print(f"[HINDSIGHT DEBUG] get_client(): base_url is None. agent={agent is not None}, env={bool(os.environ.get('HINDSIGHT_BASE_URL'))}")
+        print(f"[HINDSIGHT DEBUG] get_client(): base_url is None. agent={agent_for_cfg is not None}, env={bool(os.environ.get('HINDSIGHT_BASE_URL'))}")
         return None
 
     api_key = get_api_key(context)
@@ -359,11 +391,13 @@ async def retain_memory(context: "AgentContext", content: str, metadata: Optiona
     if not config.get("hindsight_retain_enabled", True):
         return False
 
-    client = get_client(context)
+    client = get_client(context, agent=agent_for_cfg)
     if not client:
         return False
 
     bank_id = get_bank_id(context, agent=agent_for_cfg)
+    base_url = getattr(client, "_base_url", None) or get_base_url(context, agent_for_cfg) or ""
+    retain_url = f"{str(base_url).rstrip('/')}/v1/default/banks/{bank_id}/memories"
 
     try:
         kwargs: Dict[str, Any] = {
@@ -371,16 +405,21 @@ async def retain_memory(context: "AgentContext", content: str, metadata: Optiona
             "content": content[:10000],  # Limit content size
         }
         if metadata:
-            kwargs["metadata"] = metadata
+            # The SDK schema expects metadata values to be strings. Normalize
+            # defensively so diagnostic tags/lists do not make retain fail.
+            normalized_metadata = {k: str(v) for k, v in metadata.items()}
+            kwargs["metadata"] = normalized_metadata
 
         await client.aretain(**kwargs)
 
         if config.get("hindsight_debug", False):
-            _log(context, f"Retained memory to bank '{bank_id}': {content[:80]}...", "util")
+            _log(context, f"Retained memory via {retain_url}: {content[:80]}...", "util")
         return True
     except Exception as e:
-        _log(context, f"Retain error: {e}", "error")
+        _log(context, f"Retain error via {retain_url} (bank_id='{bank_id}'): {e}", "error")
         return False
+    finally:
+        await _close_client(client)
 
 
 async def recall_memories(context: "AgentContext", query: str, agent: Any = None) -> Optional[str]:
@@ -397,7 +436,7 @@ async def recall_memories(context: "AgentContext", query: str, agent: Any = None
     if not config.get("hindsight_recall_enabled", True):
         return None
 
-    client = get_client(context)
+    client = get_client(context, agent=agent_for_cfg)
     if not client:
         return None
     bank_id = get_bank_id(context, agent=agent_for_cfg)
@@ -448,6 +487,8 @@ async def recall_memories(context: "AgentContext", query: str, agent: Any = None
         else:
             _log(context, f"Recall error: {error_msg}", "error")
         return None
+    finally:
+        await _close_client(client)
 
 
 async def reflect_context(context: "AgentContext", query: str, agent: Any = None) -> Optional[str]:
@@ -474,9 +515,13 @@ async def reflect_context(context: "AgentContext", query: str, agent: Any = None
         if time.time() - cached_time < cache_ttl:
             return cached_content
 
-    client = get_client(context)
+    client = get_client(context, agent=agent_for_cfg)
     if not client:
         return None
+
+    base_url = getattr(client, "_base_url", None) or get_base_url(context, agent_for_cfg) or ""
+    reflect_url = f"{str(base_url).rstrip('/')}/v1/default/banks/{bank_id}/reflect"
+    client_module = getattr(getattr(client, "__class__", None), "__module__", "unknown")
 
     try:
         # Truncate query to stay within Hindsight's 500-token query limit (GitHub #1 Bug 3)
@@ -489,6 +534,7 @@ async def reflect_context(context: "AgentContext", query: str, agent: Any = None
             query=safe_query,
             budget=config.get("hindsight_reflect_budget", "low"),
             max_tokens=config.get("hindsight_reflect_max_tokens", 500),
+            exclude_mental_models=True,
         )
 
         content = None
@@ -507,8 +553,20 @@ async def reflect_context(context: "AgentContext", query: str, agent: Any = None
         return content
 
     except Exception as e:
-        _log(context, f"Reflect error: {e}", "error")
+        status = getattr(e, "status", None)
+        reason = getattr(e, "reason", None)
+        body = getattr(e, "body", None)
+        body_preview = str(body)[:500] if body else ""
+        _log(
+            context,
+            f"Reflect error via {reflect_url} "
+            f"(bank_id='{bank_id}', status={status}, reason={reason}, client_module='{client_module}'): "
+            f"{e}; body={body_preview}",
+            "error",
+        )
         return None
+    finally:
+        await _close_client(client)
 
 
 def clear_cache(bank_id: Optional[str] = None) -> None:

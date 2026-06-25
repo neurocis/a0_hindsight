@@ -52,27 +52,26 @@ class HindsightRetain(Extension):
         if not config.get("hindsight_retain_enabled", True):
             return
 
-        # Run retention as a fire-and-forget task on the SAME event loop.
-        # Using asyncio.create_task() instead of DeferredTask because:
-        # - DeferredTask creates a separate background event loop thread
-        # - The LLM client (httpx) and Hindsight SDK (aiohttp) use
-        #   asyncio.timeout() internally, which requires being inside a
-        #   proper asyncio Task on the current running loop
-        # - Running on a different loop causes:
-        #   'Timeout context manager should be used inside a task'
+        # Reliability over fire-and-forget: await the retain work with a bounded
+        # timeout. create_task() can be cancelled when the agent turn finishes,
+        # which silently drops memories even though retain is enabled.
+        retain_timeout = float(config.get("hindsight_retain_timeout", 60) or 60)
         try:
-            asyncio.create_task(
+            await asyncio.wait_for(
                 self._retain_to_hindsight(
                     self.agent,
                     context,
                     loop_data,
                     config,
-                )
+                ),
+                timeout=retain_timeout,
             )
-        except RuntimeError:
-            # No running event loop - should not happen in extension context,
-            # but handle gracefully
-            pass
+        except asyncio.TimeoutError:
+            context.log.log(
+                type="warning",
+                heading=f"Hindsight retain timed out after {retain_timeout}s",
+                content="Retain did not complete; cursor was not advanced so the next turn can retry.",
+            )
 
     @staticmethod
     async def _retain_to_hindsight(agent, context, loop_data, config):
@@ -105,47 +104,46 @@ class HindsightRetain(Extension):
                 log_item.update(heading="No new messages to retain to Hindsight.")
                 return
 
-            # Format new messages as text using the history module's output_text()
-            # Note: agent.concat_messages() ignores its argument and always returns
-            # the full history, so we format the delta directly
-            system = agent.read_prompt("hindsight.retain_extract.sys.md")
-            msgs_text = history_output_text(new_output)
-            # Call utility LLM to extract key information from conversation
-            memories_json = await agent.call_utility_model(
-                system=system,
-                message=msgs_text,
-                background=True,
-            )
-
-            if not memories_json or not isinstance(memories_json, str):
-                log_item.update(heading="No content to retain to Hindsight.")
+            # Format new messages as text using the history module's output_text().
+            # By default, send the rich raw delta directly to Hindsight. Hindsight
+            # retain already extracts facts/entities/relations server-side, while
+            # the extra utility-model preprocessing has historically failed or
+            # returned [] and caused automatic memory writes to stop.
+            msgs_text = history_output_text(new_output).strip()
+            if not msgs_text:
+                log_item.update(heading="Empty message delta for Hindsight retain.")
                 return
 
-            memories_json = memories_json.strip()
-            if not memories_json:
-                log_item.update(heading="Empty response for Hindsight retain.")
-                return
+            use_preprocess = bool(config.get("hindsight_retain_use_utility_extract", False))
+            memories = [msgs_text]
 
-            try:
-                memories = DirtyJson.parse_string(memories_json)
-            except Exception as e:
-                log_item.update(heading=f"Failed to parse retain content: {e}")
-                return
+            if use_preprocess:
+                system = agent.read_prompt("hindsight.retain_extract.sys.md")
+                memories_json = await agent.call_utility_model(
+                    system=system,
+                    message=msgs_text,
+                    background=True,
+                )
 
-            if memories is None:
-                log_item.update(heading="No valid content to retain.")
-                return
-
-            if not isinstance(memories, list):
-                if isinstance(memories, (str, dict)):
-                    memories = [memories]
-                else:
-                    log_item.update(heading="Invalid retain content format.")
-                    return
-
-            if len(memories) == 0:
-                log_item.update(heading="No useful information to retain to Hindsight.")
-                return
+                if memories_json and isinstance(memories_json, str) and memories_json.strip():
+                    try:
+                        parsed = DirtyJson.parse_string(memories_json.strip())
+                        if parsed is None:
+                            memories = [msgs_text]
+                        elif isinstance(parsed, list):
+                            memories = parsed or [msgs_text]
+                        elif isinstance(parsed, str):
+                            memories = [parsed]
+                        elif isinstance(parsed, dict):
+                            memories = [str(parsed)]
+                        else:
+                            memories = [msgs_text]
+                    except Exception as e:
+                        log_item.update(
+                            heading="Hindsight retain preprocess parse failed; retaining raw delta",
+                            content=f"{type(e).__name__}: {e}",
+                        )
+                        memories = [msgs_text]
 
             # Retain each memory to Hindsight
             retained = 0

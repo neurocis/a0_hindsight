@@ -32,6 +32,8 @@ hindsight_bank_id: ""
 
 # Enable/disable individual Hindsight operations
 hindsight_retain_enabled: true
+hindsight_retain_timeout: 60
+hindsight_retain_use_utility_extract: false
 hindsight_recall_enabled: true
 hindsight_reflect_enabled: true
 
@@ -41,7 +43,8 @@ hindsight_recall_budget: "mid"
 
 # Reflect settings
 hindsight_reflect_budget: "low"
-hindsight_reflect_max_tokens: 500
+hindsight_reflect_max_tokens: 192
+hindsight_reflect_timeout: 15
 
 # Cache TTL for reflect context (seconds)
 hindsight_cache_ttl: 120
