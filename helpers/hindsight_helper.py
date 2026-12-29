@@ -23,20 +23,66 @@ vendor_dir = os.path.join(plugin_dir, "vendor")
 if vendor_dir not in sys.path:
     sys.path.insert(0, vendor_dir)
 
+def _drop_vendor_path() -> None:
+    """Remove vendor/ from sys.path (GitHub #4).
+
+    Vendored binary wheels can be built for a different Python ABI than the
+    runtime (e.g. a cp312 pydantic_core .so on Python 3.13). Because vendor/
+    is prepended to sys.path, a broken vendored copy shadows a working
+    site-packages install, so the import must be retried without it.
+    """
+    while vendor_dir in sys.path:
+        sys.path.remove(vendor_dir)
+
+
+def _purge_partial_imports() -> None:
+    """Drop modules left behind by a failed vendor import chain.
+
+    A failed hindsight_client import can leave partially imported
+    pydantic/pydantic_core submodules in sys.modules; retrying without
+    clearing them risks mixing vendored and site-packages modules.
+    """
+    for name in list(sys.modules):
+        if name.startswith(("hindsight_client", "pydantic")):
+            sys.modules.pop(name, None)
+
+
+import logging as _logging
+_logger = _logging.getLogger(__name__)
+
 try:
     from hindsight_client import Hindsight
     HINDSIGHT_AVAILABLE = True
-except ImportError:
-    # Do NOT auto-install at module import time — it blocks the main thread
-    # for up to 30s (GitHub #2 Bug 5). Let the init extension handle
-    # installation asynchronously instead.
-    import logging as _logging
-    _logging.getLogger(__name__).info(
-        "[Hindsight] hindsight_client not available at import time — "
-        "init extension will handle installation if needed."
+except (ImportError, OSError) as vendor_err:
+    # GitHub #4: vendor-first import can fail on a stale or ABI-mismatched
+    # vendored binary even when a valid site-packages install of
+    # hindsight_client exists. Drop the vendor path and retry the normal
+    # import so retain/recall/reflect keep working (with a visible log)
+    # instead of silently degrading to disabled.
+    _logger.info(
+        "[Hindsight] vendored hindsight_client import failed (%s: %s) — "
+        "falling back to site-packages import."
+        % (type(vendor_err).__name__, vendor_err)
     )
-    HINDSIGHT_AVAILABLE = False
-    Hindsight = None  # type: ignore[assignment,misc]
+    _drop_vendor_path()
+    _purge_partial_imports()
+    try:
+        from hindsight_client import Hindsight
+        HINDSIGHT_AVAILABLE = True
+        _logger.info(
+            "[Hindsight] fallback active: hindsight_client imported from "
+            "site-packages, not vendor/."
+        )
+    except (ImportError, OSError):
+        # Do NOT auto-install at module import time — it blocks the main thread
+        # for up to 30s (GitHub #2 Bug 5). Let the init extension handle
+        # installation asynchronously instead.
+        _logger.info(
+            "[Hindsight] hindsight_client not available at import time — "
+            "init extension will handle installation if needed."
+        )
+        HINDSIGHT_AVAILABLE = False
+        Hindsight = None  # type: ignore[assignment,misc]
 
 # Module-level caches
 _reflect_cache: Dict[str, tuple] = {}  # bank_id -> (timestamp, content)
@@ -156,7 +202,7 @@ def is_hindsight_client_available() -> bool:
         Hindsight = _LiveHindsight
         HINDSIGHT_AVAILABLE = True
         available = True
-    except ImportError:
+    except (ImportError, OSError):
         Hindsight = None  # type: ignore[assignment,misc]
         HINDSIGHT_AVAILABLE = False
         available = False
